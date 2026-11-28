@@ -30,6 +30,8 @@ export interface EvidenceBriefInput {
   readonly objective: string;
   readonly objectiveDigest: string;
   readonly claim?: string;
+  /** Ralph: the task file's current contents (worker-maintained, bounded). */
+  readonly checklist?: { readonly path: string; readonly text: string };
   readonly changedFiles: readonly string[];
   readonly commands: readonly string[];
   readonly recentTail: readonly { readonly role: string; readonly text: string }[];
@@ -98,6 +100,12 @@ export function assembleEvidenceBrief(input: EvidenceBriefInput): string {
     input.objectiveDigest,
     input.claim !== undefined ? "--- WORKER CLAIM (untrusted) ---" : undefined,
     input.claim !== undefined ? input.claim.slice(0, MAX_RECENT_MESSAGE_CHARS) : undefined,
+    input.checklist !== undefined ? `--- CHECKLIST ${input.checklist.path} (worker-maintained) ---` : undefined,
+    input.checklist !== undefined
+      ? input.checklist.text.length > MAX_CHANGE_CHARS
+        ? `${input.checklist.text.slice(0, MAX_CHANGE_CHARS)}\n… (truncated)`
+        : input.checklist.text || "(empty)"
+      : undefined,
     "--- CHANGED FILES ---",
     files.length > 0 ? files.join("\n") : "(none reported)",
     "--- COMMANDS RUN ---",

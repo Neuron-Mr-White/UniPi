@@ -97,6 +97,7 @@ export interface ContinuationDeps {
   taskGate?: GoalTaskGateDeps;
   /** Best-effort task-gate decision trace (Maka recordDecision). */
   onTaskGateDecision?(trace: { goalId: string; decision: GoalTaskGateDecision; tasks: readonly string[] }): void;
+  /** Tokens the turn that just ended used (per run, not cumulative). */
   getTokenCount?(): number | undefined;
   now?(): number;
   schedule?(callback: () => void, delayMs: number): void;
@@ -224,7 +225,7 @@ export class GoalContinuation {
     return { action: "redeliver", text, attempt };
   }
 
-  /** Late-bound token counter (runtime wiring sets it per agent_end). */
+  /** Late-bound per-turn usage (runtime wiring sets it at every agent_end). */
   setTokenCounter(counter: () => number | undefined): void {
     this.tokenCounter = counter;
   }
@@ -272,7 +273,10 @@ export class GoalContinuation {
   async onTurnEnd(activity: TurnActivity): Promise<ContinuationDecision> {
     const machine = this.deps.machine;
     const goal = machine.getActive();
-    if (!goal) {
+    // Only an active goal / ralph-loop owner drives the goal (#47): a parked
+    // or foreign owner's turn must never settle it or schedule a continuation.
+    const driver = this.deps.owner.getActive();
+    if (!goal || !driver || (driver.kind !== "goal" && driver.kind !== "ralph-loop")) {
       // No drivable goal: a pending proposal could never be settled — drop it
       // so get_goal stops advertising "verification pending" forever.
       this.deps.toolset.discardProposal();
@@ -289,7 +293,8 @@ export class GoalContinuation {
     }
 
     const proposal = this.deps.toolset.consumeProposal();
-    const tokensNow = this.tokenCounter?.() ?? this.deps.getTokenCount?.();
+    // This turn's own usage (per run); the machine adds it to the goal total.
+    const tokensUsed = this.tokenCounter?.() ?? this.deps.getTokenCount?.();
 
     let settled: GoalState | undefined;
     // Task gate (Maka goal-task-gate-policy): open todowrite items turn a
@@ -307,8 +312,8 @@ export class GoalContinuation {
         goalId: goal.goalId,
         revision: goal.revision,
         madeProgress: activity.toolCalls > 0 ? true : undefined,
-        ...(tokensNow !== undefined ? { tokensNow } : {}),
-        ...(tokensNow !== undefined ? { tokensEstimated: this.tokensEstimated } : {}),
+        ...(tokensUsed !== undefined ? { tokensUsed } : {}),
+        ...(tokensUsed !== undefined ? { tokensEstimated: this.tokensEstimated } : {}),
       });
       this.tokensEstimated = false;
     } else if (proposal?.kind === "completion") {
@@ -343,8 +348,8 @@ export class GoalContinuation {
         // (work done, claimed early — common in batched goals); a met claim
         // completed above; an inconclusive/failed verifier is neutral.
         madeProgress: verdict.verdict === "not_met" ? activity.changedFiles.length > 0 : undefined,
-        ...(tokensNow !== undefined ? { tokensNow } : {}),
-        ...(tokensNow !== undefined ? { tokensEstimated: this.tokensEstimated } : {}),
+        ...(tokensUsed !== undefined ? { tokensUsed } : {}),
+        ...(tokensUsed !== undefined ? { tokensEstimated: this.tokensEstimated } : {}),
       });
       this.tokensEstimated = false;
       if (settled?.status === "paused") {
@@ -365,7 +370,7 @@ export class GoalContinuation {
         revision: goal.revision,
         blockedProposal: true,
         ...(proposal.safetyRefusal ? { safetyRefusal: true } : {}),
-        ...(tokensNow !== undefined ? { tokensNow } : {}),
+        ...(tokensUsed !== undefined ? { tokensUsed } : {}),
       });
     } else {
       settled = machine.settleTurn({
@@ -373,10 +378,12 @@ export class GoalContinuation {
         revision: goal.revision,
         // v1 progress heuristic: any tool activity counts as attempted
         // progress; zero tools is neutral, not negative (the nudge handles it).
-        madeProgress: activity.toolCalls > 0 ? true : undefined,
+        // A ralph loop judges progress itself (items checked per ralph_done,
+        // #46), so its turn-end settlement stays neutral.
+        madeProgress: driver.kind === "ralph-loop" ? undefined : activity.toolCalls > 0 ? true : undefined,
         ...(activity.waiting ? { waiting: true } : {}),
-        ...(tokensNow !== undefined ? { tokensNow } : {}),
-        ...(tokensNow !== undefined ? { tokensEstimated: this.tokensEstimated } : {}),
+        ...(tokensUsed !== undefined ? { tokensUsed } : {}),
+        ...(tokensUsed !== undefined ? { tokensEstimated: this.tokensEstimated } : {}),
       });
       this.tokensEstimated = false;
     }

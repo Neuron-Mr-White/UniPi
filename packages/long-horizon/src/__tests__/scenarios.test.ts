@@ -290,12 +290,11 @@ test("scenario 7: budget wrap-up delivered once, owner finished, next plain turn
   const w = world();
   w.machine.create("bounded work", { tokenBudget: 1_000 });
   w.owner.activate("goal", "bounded work");
-  let tokens = 100;
-  w.continuation.setTokenCounter(() => tokens);
-  await fire(w.pi, "agent_end", { messages: [] }); // kickoff (no settle)
-  await fire(w.pi, "agent_end", { messages: [] }); // settle 1: baseline lands at 100
-  tokens = 100_000;
-  await fire(w.pi, "agent_end", { messages: [] }); // settle 2: budget blow-through
+  const turn = (totalTokens: number) => ({ messages: [{ role: "assistant", content: "work", usage: { totalTokens } }] });
+  await fire(w.pi, "agent_end", turn(5_000)); // creation turn → kickoff (no settle, not counted)
+  await fire(w.pi, "agent_end", turn(600)); // settle 1: 600 used
+  assert.equal(w.machine.get()?.status, "active");
+  await fire(w.pi, "agent_end", turn(600)); // settle 2: 1_200 >= 1_000
   assert.equal(w.machine.get()?.status, "budget_limited");
   assert.equal(w.owner.getActive(), undefined);
   const wrapUps = w.pi.sent.filter((message) => message.includes("budget limit"));

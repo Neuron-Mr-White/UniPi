@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, beforeEach } from "node:test";
@@ -10,7 +10,8 @@ import { OwnerCoordinator } from "../owner.js";
 import { Gate } from "../gate.js";
 import { GoalContinuation } from "../engine/continuation.js";
 import { DEFAULT_SETTINGS } from "../settings.js";
-import { registerLongHorizonCommands, stopActiveOwner } from "../commands.js";
+import { RalphLoop } from "../engine/ralph.js";
+import { parseRalphStartArgs, registerLongHorizonCommands, stopActiveOwner, syncGoalWithOwner } from "../commands.js";
 
 interface Handler {
   handler: (args: string, ctx: never) => Promise<void>;
@@ -36,7 +37,8 @@ interface Rig {
 function rig(): Rig {
   const dir = mkdtempSync(join(tmpdir(), "lh-cmds-"));
   const machine = new GoalMachine({ statePath: () => join(dir, "goal.json") });
-  const owner = new OwnerCoordinator({ statePath: () => join(dir, "owner.json") });
+  // Production wiring (index.ts): owner park/resume/clear drives the goal machine.
+  const owner = new OwnerCoordinator({ statePath: () => join(dir, "owner.json"), onChange: (_s, event) => syncGoalWithOwner(event, machine) });
   const toolset = new GoalToolset({ machine, owner });
   const gate = new Gate({ owner, loadSettings: () => DEFAULT_SETTINGS, env: {} });
   const notifications: string[] = [];
@@ -323,5 +325,113 @@ test("stopping a ralph loop also ends its checklist goal (a later /unipi:goal mu
   assert.ok(stopActiveOwner(pi, gate, owner, machine));
   assert.equal(owner.getActive(), undefined);
   assert.notEqual(machine.get()?.status, "active");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ── #47: a parked goal never keeps driving ───────────────────────────────
+
+test("#47: /unipi:swarm <prompt> mid-goal pauses the goal; no continuation while parked; resume restores it", async () => {
+  const r = rig();
+  startGoal(r, "create two files");
+  const goalId = r.machine.get()!.goalId;
+  r.machine.markKickoffDelivered(goalId);
+
+  await r.run("unipi:swarm", "Reply only with PARK_SWITCH_OK.");
+  assert.equal(r.owner.getParked()?.kind, "goal");
+  assert.equal(r.machine.get()?.status, "paused");
+  assert.equal(r.machine.get()?.reason, "paused(superseded)");
+
+  const sentBefore = r.sent.length;
+  const decision = await r.continuation.onTurnEnd({ toolCalls: 3, changedFiles: [], commands: [], recentTail: [] });
+  assert.deepEqual(decision, { action: "none", reason: "no-active-goal" });
+  assert.equal(r.sent.length, sentBefore, "no Goal · Continuation dispatched for the parked goal");
+
+  await r.run("unipi:goal", "resume");
+  assert.equal(r.owner.getActive()?.kind, "goal");
+  assert.equal(r.machine.get()?.status, "active");
+  assert.equal(r.machine.get()?.goalId, goalId, "same goal resumed");
+  const resumed = await r.continuation.onTurnEnd({ toolCalls: 1, changedFiles: [], commands: [], recentTail: [] });
+  assert.equal(resumed.action, "continue");
+});
+
+test("#47: a refused switch (park slot held) leaves the goal active and owned", async () => {
+  const r = rig();
+  r.owner.activate("graph", "g1");
+  r.owner.suspend("paused(user_requested)");
+  startGoal(r);
+  await r.run("unipi:swarm", "do something else");
+  assert.equal(r.owner.getActive()?.kind, "goal");
+  assert.equal(r.machine.get()?.status, "active");
+});
+
+test("#47: a goal settled by a non-goal owner's turn is never driven", async () => {
+  const r = rig();
+  r.machine.create("recorded but not driving");
+  r.machine.markKickoffDelivered(r.machine.get()!.goalId);
+  r.owner.activate("swarm", "s1");
+  const decision = await r.continuation.onTurnEnd({ toolCalls: 2, changedFiles: [], commands: [], recentTail: [] });
+  assert.deepEqual(decision, { action: "none", reason: "no-active-goal" });
+  assert.equal(r.machine.get()?.turn, 0);
+});
+
+test("#47: clearing a parked goal ends it, so a new goal can start", async () => {
+  const r = rig();
+  startGoal(r);
+  await r.run("unipi:swarm", "switch");
+  await r.run("unipi:goal", "clear");
+  assert.equal(r.owner.getParked(), undefined);
+  assert.equal(r.machine.get()?.status, "complete");
+  assert.equal(r.machine.create("next goal").kind, "created");
+});
+
+// ── #48: ralph start keeps the markdown structure ────────────────────────
+
+test("#48: parseRalphStartArgs keeps newlines, headings, indentation and code fences", () => {
+  const rows = parseRalphStartArgs(" lh-md-smoke\n- [ ] Task A\n- [ ] Task B\n- [ ] Task C");
+  assert.deepEqual(rows, { name: "lh-md-smoke", content: "- [ ] Task A\n- [ ] Task B\n- [ ] Task C" });
+
+  const structured = "# Phase 1\n\n- [ ] Task A\n  - [ ] nested  two  spaces\n\n## Phase 2\n\n```sh\nnpm test\n```\n- [ ] Task C";
+  assert.equal(parseRalphStartArgs(` "my loop"\n${structured}\n`)?.content, structured);
+  assert.equal(parseRalphStartArgs(` "my loop"\n${structured}`)?.name, "my loop");
+
+  const crlf = parseRalphStartArgs(" win\r\n- [ ] A\r\n- [ ] B\r\n");
+  assert.equal(crlf?.content, "- [ ] A\n- [ ] B");
+  assert.equal(parseRalphStartArgs(" one - [ ] inline")?.content, "- [ ] inline");
+
+  assert.deepEqual(parseRalphStartArgs(" plan --file PLAN.md"), { name: "plan", content: "", file: "PLAN.md" });
+  assert.deepEqual(parseRalphStartArgs(' plan --file "docs/my plan.md" '), { name: "plan", content: "", file: "docs/my plan.md" });
+  assert.equal(parseRalphStartArgs("   "), undefined);
+});
+
+test("#48: /unipi:ralph start writes the multiline checklist verbatim; --file reads a workspace file", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "lh-ralph-start-"));
+  const machine = new GoalMachine({ statePath: () => join(dir, "goal.json") });
+  const owner = new OwnerCoordinator({ statePath: () => join(dir, "owner.json") });
+  const gate = new Gate({ owner, loadSettings: () => DEFAULT_SETTINGS, env: {} });
+  const ralph = new RalphLoop({ machine, owner, ralphDir: () => join(dir, "ralph"), send: () => undefined });
+  const commands = new Map<string, Handler>();
+  const pi = { registerCommand: (name: string, options: Handler) => commands.set(name, options), on: () => () => undefined } as never;
+  registerLongHorizonCommands(pi, gate, owner, ralph, undefined, machine);
+  const notes: string[] = [];
+  const ctx = { hasUI: true, cwd: dir, isIdle: () => true, ui: { notify: (text: string) => notes.push(text) } } as never;
+  const run = (args: string) => commands.get("unipi:ralph")!.handler(args, ctx);
+
+  const markdown = "# Phase 1\n\n- [ ] Task A\n- [ ] Task B\n\n## Phase 2\n\n- [ ] Task C";
+  await run(`start lh-md-smoke\n${markdown}`);
+  assert.equal(readFileSync(ralph.taskFilePath("lh-md-smoke"), "utf-8"), markdown);
+  assert.equal(ralph.progressSummary().total, 3);
+
+  // Finish it so a second loop can start, then start one from a file.
+  owner.finish("stopped(test)");
+  machine.clear();
+  writeFileSync(join(dir, "PLAN.md"), "- [ ] one\r\n- [ ] two\r\n");
+  await run("start from-file --file PLAN.md");
+  assert.equal(readFileSync(ralph.taskFilePath("from-file"), "utf-8"), "- [ ] one\n- [ ] two");
+  assert.equal(ralph.progressSummary().total, 2);
+
+  owner.finish("stopped(test)");
+  machine.clear();
+  await run("start missing --file nope.md");
+  assert.match(notes.at(-1) ?? "", /cannot read .*nope\.md/);
   rmSync(dir, { recursive: true, force: true });
 });

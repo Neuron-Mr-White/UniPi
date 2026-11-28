@@ -20,11 +20,36 @@ import { bus, appendProgress, registerCommandRunner, sendHarnessUserMessage, UNI
 import type { LhMode, OwnerKind } from "./modes.js";
 import { isLhMode, MODE_REGISTRY, modeForOwnerKind } from "./modes.js";
 import type { Gate } from "./gate.js";
-import type { OwnerCoordinator } from "./owner.js";
+import type { OwnerCoordinator, OwnerEvent } from "./owner.js";
 import type { RalphLoop } from "./engine/ralph.js";
 import type { GoalMachine } from "./engine/goal-state.js";
 import type { GoalToolset } from "./tools/goal.js";
 import { loadSettings } from "./settings.js";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
+/** CRLF → LF; drop leading blank lines and trailing whitespace, keep indentation. */
+function normalizeTaskContent(text: string): string {
+  return text.replace(/\r\n?/g, "\n").replace(/^(?:[ \t]*\n)+/, "").trimEnd();
+}
+
+/**
+ * Parse what follows `/unipi:ralph start` from the RAW argument string (#48):
+ * the markdown keeps its newlines, headings, and indentation. Returns the
+ * loop name plus either inline content or a `--file <path>` to read.
+ */
+export function parseRalphStartArgs(
+  raw: string,
+): { name: string; content: string; file?: string } | undefined {
+  const match = raw.replace(/^\s+/, "").match(/^(?:"([^"]+)"|(\S+))([\s\S]*)$/);
+  if (!match) return undefined;
+  const name = (match[1] ?? match[2]).trim();
+  if (!name) return undefined;
+  const rest = match[3] ?? "";
+  const file = rest.match(/^\s+--file\s+(?:"([^"]+)"|(\S+))\s*$/);
+  if (file) return { name, content: "", file: file[1] ?? file[2] };
+  return { name, content: normalizeTaskContent(rest.replace(/^[ \t]+/, "")) };
+}
 
 /** Progress-bar hooks (all output is user-only; see src/progress.ts). */
 export interface ProgressHooks {
@@ -80,6 +105,25 @@ export function stopActiveOwner(
   return finished?.ownerId ?? active.ownerId;
 }
 
+/**
+ * Keep the goal machine in step with the owner that drives it (#47). A goal
+ * or ralph-loop owner rides the machine: parking the owner pauses the goal
+ * (no continuation can drive it), resuming the owner resumes it, and clearing
+ * the parked owner ends it. Wired to OwnerCoordinator.onChange, so every
+ * park/resume path (slash commands, gate switches, the app's mode chip, ralph
+ * stop) stays consistent, and a refused park never touches the goal.
+ */
+export function syncGoalWithOwner(event: OwnerEvent, machine: GoalMachine): void {
+  if (!("owner" in event) || (event.owner.kind !== "goal" && event.owner.kind !== "ralph-loop")) return;
+  if (event.type === "suspended") {
+    machine.pause(event.owner.reason === "paused(user_requested)" ? "paused(user_requested)" : "paused(superseded)");
+  } else if (event.type === "resumed") {
+    machine.resume();
+  } else if (event.type === "cleared") {
+    machine.clear();
+  }
+}
+
 function ownerSnapshotText(owner: OwnerCoordinator): string {
   const active = owner.getActive();
   const parked = owner.getParked();
@@ -104,7 +148,7 @@ function ownerSnapshotText(owner: OwnerCoordinator): string {
 /** Short user-facing mode descriptions: use case + cost/success (design §2 rubric). */
 const MODE_DESCRIPTIONS = {
   goal: "One objective until verifiably true. Use: medium-complex single deliverables. Cost/success: pareto per success. (<prompt> | status | stop | resume | clear)",
-  ralph: "Checklist grind over iterations. Use: enumerable chores, repo-scale plans. Cost/success: low cost, solid success. (start <name> | stop | status | resume | clear | <prompt>)",
+  ralph: "Checklist grind over iterations. Use: enumerable chores, repo-scale plans. Cost/success: low cost, solid success. (start <name> <checklist> | start <name> --file <path> | stop | status | resume | clear | <prompt>)",
   swarm: "Parallel fan-out + one synthesis on the agent graph. Use: complex decomposable work. Cost/success: higher cost, high coverage. (<prompt> | status | history | stop | resume | clear)",
   graph: "Dependent multi-step work on the durable agent graph. Use: later steps need earlier results. Cost/success: highest; run when the shape demands it. (<prompt> | status | history | stop | resume | clear)",
 } as const;
@@ -139,7 +183,7 @@ const graphCompletions = (prefix: string): CompletionItem[] => {
 
 const ralphCompletions = (prefix: string): CompletionItem[] => {
   const subs: CompletionItem[] = [
-    { value: "start ", label: "start <name>", description: "begin a loop with a task file" },
+    { value: "start ", label: "start <name>", description: "begin a loop: <checklist> inline or --file <path>" },
     { value: "stop", label: "stop", description: "park the active loop" },
     { value: "status", label: "status", description: "loop + task-file progress" },
     { value: "resume", label: "resume", description: "reactivate the parked loop" },
@@ -182,14 +226,22 @@ export function registerLongHorizonCommands(
 
     // Ralph-specific: start reads/writes a task file; stop suspends.
     if (mode === "ralph" && ralph && sub === "start") {
-      const rest = parts.slice(1).join(" ");
-      const nameMatch = rest.match(/^(?:"([^"]+)"|(\S+))\s*([\s\S]*)$/);
-      if (!nameMatch) {
-        notify(ctx, `Usage: /unipi:ralph start <name> <task content> — the checklist is written to ${ralph.taskDirPath()}/<name>.md.`);
+      const parsed = parseRalphStartArgs(args.trimStart().slice(sub.length));
+      if (!parsed) {
+        notify(ctx, `Usage: /unipi:ralph start <name> <task content> | --file <path> — the checklist is written to ${ralph.taskDirPath()}/<name>.md.`);
         return;
       }
-      const name = (nameMatch[1] ?? nameMatch[2]).trim();
-      const content = (nameMatch[3] ?? "").trim();
+      const { name } = parsed;
+      let content = parsed.content;
+      if (parsed.file !== undefined) {
+        const path = resolve(ctx.cwd, parsed.file);
+        try {
+          content = normalizeTaskContent(readFileSync(path, "utf-8"));
+        } catch (err) {
+          notify(ctx, `Loop not started: cannot read ${path} (${err instanceof Error ? err.message : String(err)}).`);
+          return;
+        }
+      }
       if (!content) {
         notify(ctx, `Provide the task content (markdown with \`- [ ]\` items) after the name — it is written to ${ralph.taskFilePath(name)}.`);
         return;
@@ -374,7 +426,7 @@ export function registerLongHorizonCommands(
   // UNI-269: the app's mode chip (app-bridge `set_lh_mode`) — switch the
   // session's working mode without sending a prompt.
   registerCommandRunner(LH_MODE_RUNNER, async (_ctx, args) =>
-    selectSessionMode(gate, owner, String((args as { mode?: unknown } | undefined)?.mode ?? ""), stopActiveOwnerFor, machine),
+    selectSessionMode(gate, owner, String((args as { mode?: unknown } | undefined)?.mode ?? ""), stopActiveOwnerFor),
   );
 }
 
@@ -398,7 +450,6 @@ export function selectSessionMode(
   owner: OwnerCoordinator,
   mode: string,
   stopActive: () => string | undefined,
-  machine?: GoalMachine,
 ): SelectModeResult {
   if (!isLhMode(mode)) return { ok: false, reason: `unknown mode "${mode}"` };
   if (mode === "none") {
@@ -409,8 +460,7 @@ export function selectSessionMode(
   const active = owner.getActive();
   if (active && modeForOwnerKind(active.kind) === mode) return { ok: true, mode };
   if (active) {
-    // Same as the gate's suspend-and-switch hook: a goal pauses with its owner.
-    if (active.kind === "goal") machine?.pause("paused(superseded)");
+    // A goal pauses with its owner (syncGoalWithOwner on the suspended event).
     const reason = `paused(superseded_by:${mode})`;
     const suspended = owner.suspend(reason);
     if (!suspended) {

@@ -58,25 +58,84 @@ test("condition limit enforced (codeUnits and utf8 bytes)", () => {
 
 test("settlement: CAS — stale revision silently ignored", () => {
   const { m, goal, dir } = create();
-  const settled = m.settleTurn({ goalId: goal!.goalId, revision: 0, tokensNow: 1000 });
+  const settled = m.settleTurn({ goalId: goal!.goalId, revision: 0, tokensUsed: 1000 });
   assert.ok(settled);
-  const stale = m.settleTurn({ goalId: goal!.goalId, revision: 0, tokensNow: 2000 });
+  const stale = m.settleTurn({ goalId: goal!.goalId, revision: 0, tokensUsed: 2000 });
   assert.equal(stale, undefined);
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("baseline-pending: first tokensNow writes the baseline, budget bounds only growth", () => {
+test("#45: every settlement adds the turn's own usage; the budget bounds the running total", () => {
   const { m: mm, dir } = machine();
   mm.create("objective", { tokenBudget: 5_000 });
   const g1 = mm.getActive()!;
-  // First settlement: baseline = 10_000. Spend 4_999 below budget.
-  let state = mm.settleTurn({ goalId: g1.goalId, revision: g1.revision, tokensNow: 10_000 })!;
-  assert.equal(state.tokensAtStart, 10_000);
+  // First autonomous turn counts (no longer swallowed as a baseline).
+  let state = mm.settleTurn({ goalId: g1.goalId, revision: g1.revision, tokensUsed: 3_000 })!;
+  assert.equal(state.tokensBaselinePending, false);
+  assert.equal(state.tokensNow - state.tokensAtStart, 3_000);
   assert.equal(state.status, "active");
-  // Cross the budget: 16_000 - 10_000 >= 5_000 → budget_limited(token).
-  state = mm.settleTurn({ goalId: state.goalId, revision: state.revision, tokensNow: 16_000 })!;
+  // Per-run usage accumulates (no Math.max over a "cumulative" counter).
+  state = mm.settleTurn({ goalId: state.goalId, revision: state.revision, tokensUsed: 1_999 })!;
+  assert.equal(state.tokensNow - state.tokensAtStart, 4_999);
+  assert.equal(state.status, "active");
+  state = mm.settleTurn({ goalId: state.goalId, revision: state.revision, tokensUsed: 1 })!;
   assert.equal(state.status, "budget_limited");
   assert.equal(state.reason, "budget_limited(token)");
+  assert.equal(state.tokensNow - state.tokensAtStart, 5_000);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("#45: a verified completion still records the turn's usage; side calls add theirs without a revision bump", () => {
+  const { m: mm, dir } = machine();
+  mm.create("objective");
+  let state = mm.settleTurn({ goalId: mm.get()!.goalId, revision: 0, tokensUsed: 236_159 })!;
+  const revision = state.revision;
+  // Verifier side call lands between "read revision" and "settle": CAS intact.
+  state = mm.recordSideUsage(1_000)!;
+  assert.equal(state.revision, revision);
+  state = mm.settleTurn({
+    goalId: state.goalId,
+    revision,
+    tokensUsed: 243_059,
+    completionClaim: {},
+    verifier: { verdict: "met" },
+  })!;
+  assert.equal(state.status, "complete");
+  assert.equal(state.tokensNow - state.tokensAtStart, 236_159 + 1_000 + 243_059);
+  // Pause/resume keeps the total.
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("#45: usage survives pause/resume and an old absolute baseline keeps working", () => {
+  const { m: mm, dir } = machine();
+  mm.create("objective", { tokenBudget: 10_000 });
+  let state = mm.settleTurn({ goalId: mm.get()!.goalId, revision: 0, tokensUsed: 4_000 })!;
+  mm.pause("paused(user_requested)");
+  state = mm.resume()!;
+  assert.equal(state.tokensNow - state.tokensAtStart, 4_000);
+  state = mm.settleTurn({ goalId: state.goalId, revision: state.revision, tokensUsed: 6_000 })!;
+  assert.equal(state.status, "budget_limited");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("#46: a turn without a verdict no longer resets the inconclusive streak; resume does", () => {
+  const { m: mm, dir } = machine();
+  mm.create("objective");
+  const claim = (state: { goalId: string; revision: number }) =>
+    mm.settleTurn({ goalId: state.goalId, revision: state.revision, completionClaim: {}, verifier: { verdict: "inconclusive" } })!;
+  let state = claim(mm.get()!);
+  assert.equal(state.inconclusiveStreak, 1);
+  state = mm.settleTurn({ goalId: state.goalId, revision: state.revision, madeProgress: true })!;
+  assert.equal(state.inconclusiveStreak, 1, "plain turn-end settlement keeps the streak");
+  state = claim(state);
+  assert.equal(state.status, "paused");
+  assert.equal(state.reason, "paused(verifier_inconclusive)");
+  state = mm.resume()!;
+  assert.equal(state.inconclusiveStreak, 0);
+  // A decisive verdict resets it too.
+  state = claim(state);
+  state = mm.settleTurn({ goalId: state.goalId, revision: state.revision, completionClaim: {}, verifier: { verdict: "not_met" } })!;
+  assert.equal(state.inconclusiveStreak, 0);
   rmSync(dir, { recursive: true, force: true });
 });
 

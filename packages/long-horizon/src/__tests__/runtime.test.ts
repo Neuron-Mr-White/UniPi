@@ -132,8 +132,13 @@ test("wiring drives the loop: tool_call → agent_end → kickoff → hint", asy
   });
   assert.match(pi.sent[1] ?? "", /turn 1\/50/);
   assert.equal(machine.get()?.turn, 1);
-  // Baseline landed at the first settlement (2400 — the kickoff turn did not settle).
-  assert.equal(machine.get()?.tokensAtStart, 2400);
+  // The kickoff turn's own usage counts (2400); the creation turn (1200) does not.
+  assert.equal(machine.get()!.tokensNow - machine.get()!.tokensAtStart, 2400);
+  // Per-run usage accumulates across turns (#45).
+  await fire(pi, "agent_end", {
+    messages: [{ role: "assistant", content: "more", usage: { totalTokens: 1000 } }],
+  });
+  assert.equal(machine.get()!.tokensNow - machine.get()!.tokensAtStart, 3400);
 
   rmSync(dir, { recursive: true, force: true });
 });
@@ -235,7 +240,7 @@ test("a usage-less turn estimates tokens and the budget fires on the estimate", 
     send: (message) => pi.sendUserMessage(message),
   });
   wireRuntime(pi as never, { machine, toolset, continuation, gate, loadSettings: () => DEFAULT_SETTINGS });
-  machine.create("bounded", { tokenBudget: 10 });
+  machine.create("bounded", { tokenBudget: 50 });
   owner.activate("goal", "bounded");
   // Kickoff turn.
   await fire(pi, "agent_end", { messages: [{ role: "user", content: "go" }] });
@@ -249,8 +254,8 @@ test("a usage-less turn estimates tokens and the budget fires on the estimate", 
   const goal = machine.get()!;
   assert.equal(goal.tokensBaselinePending, false, "estimate written as tokensNow");
   assert.equal(goal.tokensEstimated, true);
-  assert.equal(goal.tokensNow - goal.tokensAtStart >= 10, false, "turn 1 = baseline");
-  // A second big usage-less turn exceeds the 10-token budget → budget_limited.
+  assert.equal(goal.tokensNow - goal.tokensAtStart, 25, "turn 1 counted: ceil(100 chars / 4)");
+  // A second big usage-less turn exceeds the 50-token budget → budget_limited.
   await fire(pi, "agent_end", {
     messages: [{ role: "assistant", content: "z".repeat(400) }],
   });
@@ -343,5 +348,36 @@ test("get_goal calls never trigger the guard even when repeated (FIX 5c)", async
     pi.emit("tool_execution_end", { toolCallId: id, toolName: "get_goal", result: "{}" });
   }
   assert.equal(pi.sent.length, 0);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("#45: verifier/progress side calls count against the goal budget", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "lh-runtime-side-"));
+  const machine = new GoalMachine({ statePath: () => join(dir, "goal.json") });
+  const owner = new OwnerCoordinator({ statePath: () => join(dir, "owner.json") });
+  const toolset = new GoalToolset({ machine, owner });
+  const pi = fakePi();
+  const gate = new Gate({ owner, loadSettings: () => DEFAULT_SETTINGS, env: {} });
+  const continuation = new GoalContinuation({
+    machine,
+    toolset,
+    owner,
+    verifier: { evaluate: async () => { throw new Error("unused"); } },
+    send: (message) => pi.sendUserMessage(message),
+  });
+  const handle = wireRuntime(pi as never, { machine, toolset, continuation, gate, loadSettings: () => DEFAULT_SETTINGS });
+  machine.create("measured");
+  owner.activate("goal", "measured");
+  const ctx = {
+    model: { provider: "p", id: "m" },
+    modelRegistry: {
+      find: () => undefined,
+      complete: async () => ({ content: '{"percent": 40, "summary": "halfway"}', usage: { totalTokens: 777 } }),
+    },
+  };
+  await handle.estimateGoal(ctx as never);
+  const goal = machine.get()!;
+  assert.equal(goal.tokensNow - goal.tokensAtStart, 777);
+  assert.equal(goal.revision, 0, "side usage is bookkeeping, not a transition");
   rmSync(dir, { recursive: true, force: true });
 });

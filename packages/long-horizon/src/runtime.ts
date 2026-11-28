@@ -218,6 +218,34 @@ export function wireRuntime(pi: ExtensionAPI, deps: RuntimeDeps): RuntimeHandle 
   let commands: string[] = [];
   let changedFiles: string[] = [];
 
+  // ── ralph evidence (#46): ralph_done verifies mid-turn, so it gets the
+  // files/commands of the whole loop (not one turn) plus the latest tool
+  // results (the reads/cats that verified the work) instead of an empty brief.
+  let evidenceGoalId: string | undefined;
+  let goalFiles: string[] = [];
+  let goalCommands: string[] = [];
+  let recentResults: Array<{ role: string; text: string }> = [];
+  const RECENT_RESULTS = 5;
+  const GOAL_EVIDENCE_ITEMS = 100;
+  const noteGoalEvidence = (list: string[], item: string): void => {
+    const goalId = deps.machine.get()?.goalId;
+    if (goalId !== evidenceGoalId) {
+      evidenceGoalId = goalId;
+      goalFiles = [];
+      goalCommands = [];
+      recentResults = [];
+    }
+    const existing = list.indexOf(item);
+    if (existing >= 0) list.splice(existing, 1);
+    list.push(item);
+    if (list.length > GOAL_EVIDENCE_ITEMS) list.shift();
+  };
+  deps.ralph?.setEvidence(() => ({
+    changedFiles: [...goalFiles].reverse(),
+    commands: [...goalCommands].reverse(),
+    recentTail: recentResults,
+  }));
+
   pi.on("tool_call", (event) => {
     try {
       const toolEvent = event as { toolName?: string; input?: unknown };
@@ -225,8 +253,14 @@ export function wireRuntime(pi: ExtensionAPI, deps: RuntimeDeps): RuntimeHandle 
       if (deps.gate.current()?.mode === "none") return; // plain turns don't feed the loop
       toolCalls += 1;
       const classified = classifyToolCall(toolEvent.toolName, toolEvent.input);
-      if (classified.command) commands.push(classified.command.slice(0, 200));
-      if (classified.file) changedFiles.push(classified.file.slice(0, 200));
+      if (classified.command) {
+        commands.push(classified.command.slice(0, 200));
+        noteGoalEvidence(goalCommands, classified.command.slice(0, 200));
+      }
+      if (classified.file) {
+        changedFiles.push(classified.file.slice(0, 200));
+        noteGoalEvidence(goalFiles, classified.file.slice(0, 200));
+      }
     } catch {
       // Instrumentation must never abort a turn.
     }
@@ -280,6 +314,17 @@ export function wireRuntime(pi: ExtensionAPI, deps: RuntimeDeps): RuntimeHandle 
       resultText: resultText.slice(0, 400),
       isError: toolEvent.isError === true,
     });
+    if (deps.gate.current()?.mode !== "none" && toolEvent.toolName !== "ralph_done") {
+      const classified = classifyToolCall(toolEvent.toolName, input);
+      const subject = classified.command ?? classified.file;
+      recentResults = [
+        ...recentResults,
+        {
+          role: "toolResult",
+          text: `${toolEvent.toolName}${subject ? ` ${subject.slice(0, 120)}` : ""}${toolEvent.isError === true ? " (error)" : ""}: ${resultText.slice(0, 600)}`,
+        },
+      ].slice(-RECENT_RESULTS);
+    }
     } catch {
       // Detector instrumentation must never abort a turn.
     }
@@ -306,9 +351,9 @@ export function wireRuntime(pi: ExtensionAPI, deps: RuntimeDeps): RuntimeHandle 
     commands = [];
     changedFiles = [];
 
+    // agent_end carries THIS run's messages, so their usage is the turn's own
+    // (#45) — set every turn, never carried over (it would be counted twice).
     const tokens = sumUsageTokens(messages);
-    // Only update when this turn actually reported usage — a usage-less turn
-    // keeps the last known counter (and never erases an injected one).
     if (tokens !== undefined) {
       deps.continuation.setTokenCounter(() => tokens);
       deps.continuation.setTokensEstimated(false);
@@ -318,6 +363,8 @@ export function wireRuntime(pi: ExtensionAPI, deps: RuntimeDeps): RuntimeHandle 
       const estimated = estimateTokens(messages);
       deps.continuation.setTokenCounter(() => estimated);
       deps.continuation.setTokensEstimated(true);
+    } else {
+      deps.continuation.setTokenCounter(() => undefined);
     }
     deps.continuation.setNotify((text, level) => {
       try {
@@ -408,6 +455,13 @@ export function wireRuntime(pi: ExtensionAPI, deps: RuntimeDeps): RuntimeHandle 
               .join("")
           : "";
     if (!text) throw new Error("verifier: empty completion");
+    // Side calls (verifier, progress estimate) count against the goal budget
+    // too (#45); estimated from the text sizes when the provider reports none.
+    try {
+      deps.machine.recordSideUsage(sumUsageTokens([message]) ?? Math.ceil((prompt.length + text.length) / 4));
+    } catch {
+      // Bookkeeping never fails the call.
+    }
     return text;
   }
   const evaluate: VerifierEvaluate = (prompt, signal) => complete(settings().verifierModel, prompt, signal);

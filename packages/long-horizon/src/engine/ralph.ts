@@ -25,14 +25,18 @@
 import { writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { ensureDir, tryRead, writeJson } from "@pi-unipi/core";
-import type { GoalMachine } from "./goal-state.js";
+import type { GoalMachine, GoalState } from "./goal-state.js";
 import type { OwnerCoordinator } from "../owner.js";
 import {
   assembleEvidenceBrief,
   verifyCompletion,
+  type EvidenceBriefInput,
   type VerificationVerdict,
   type VerifierDeps,
 } from "./verifier.js";
+
+/** What the loop did, for the completion verifier (runtime wiring supplies it). */
+export type RalphEvidence = Pick<EvidenceBriefInput, "changedFiles" | "commands" | "recentTail">;
 
 /** Legacy in-repo location (v2). Model-facing text uses RalphLoop.taskFilePath(). */
 export const RALPH_DIR = ".unipi/ralph";
@@ -114,6 +118,9 @@ export type RalphEvent =
 export class RalphLoop {
   private state: LoopFileState | null = null;
   private evaluateOverride?: VerifierDeps["evaluate"];
+  private evidence?: () => RalphEvidence;
+  /** Checked items at the last ralph_done (progress = this grew); unknown after a restart. */
+  private lastChecked?: number;
   private readonly deps: RalphLoopDeps;
 
   constructor(deps: RalphLoopDeps) {
@@ -123,6 +130,11 @@ export class RalphLoop {
   /** Late-bound verifier (runtime wiring resolves the model per session). */
   setEvaluate(evaluate: VerifierDeps["evaluate"]): void {
     this.evaluateOverride = evaluate;
+  }
+
+  /** Late-bound evidence provider (runtime wiring: the loop's files, commands, tool results). */
+  setEvidence(evidence: () => RalphEvidence): void {
+    this.evidence = evidence;
   }
 
   /** Checked/total/next summary for the loop_status tool and footer. */
@@ -173,6 +185,7 @@ export class RalphLoop {
   }
 
   restore(name: string): LoopFileState | null {
+    this.lastChecked = undefined;
     const raw = tryRead(this.statePath(name));
     if (!raw) return null;
     try {
@@ -275,6 +288,7 @@ export class RalphLoop {
       startedAt: now,
     };
     this.state = state;
+    this.lastChecked = items.filter((item) => item.checked).length;
     writeJson(this.statePath(name), state);
 
     this.deps.owner.activate("ralph-loop", name);
@@ -298,21 +312,29 @@ export class RalphLoop {
     const markdown = tryRead(this.taskPath(state.name)) ?? "";
     const items = parseChecklist(markdown);
     const remaining = items.filter((item) => !item.checked).length;
-
-    // Settle the goal turn: iteration progress = items checked this round.
-    const goal = this.deps.machine.getActive();
-    if (goal) {
-      this.deps.machine.settleTurn({
-        goalId: goal.goalId,
-        revision: goal.revision,
-        madeProgress: true, // ralph_done means the iteration did its items
-      });
-    }
+    const checked = items.length - remaining;
+    // Progress = more items checked than at the last ralph_done (#46); a
+    // repeated ralph_done with nothing new is no progress. Unknown after a
+    // restart → neutral.
+    const madeProgress = this.lastChecked === undefined ? undefined : checked > this.lastChecked;
+    this.lastChecked = checked;
 
     if (remaining === 0) {
-      // All items checked → completion claim; the verifier judges the file.
+      // All items checked → completion claim; verifyCompletion settles the
+      // turn with the verdict (settling here too would reset its streaks).
       this.deps.onEvent?.({ type: "iteration_done", name: state.name, iteration: state.iteration, remaining: 0 });
       return { ok: true, completionClaim: true };
+    }
+
+    const goal = this.deps.machine.getActive();
+    if (goal) {
+      const settled = this.deps.machine.settleTurn({
+        goalId: goal.goalId,
+        revision: goal.revision,
+        ...(madeProgress !== undefined ? { madeProgress } : {}),
+      });
+      const stopped = this.stopIfSettledOut(settled);
+      if (stopped) return { ok: false, reason: stopped };
     }
 
     const next = { ...state, iteration: state.iteration + 1 };
@@ -334,18 +356,24 @@ export class RalphLoop {
     | { kind: "met"; reason: string }
     | { kind: "not_met"; reason: string; missing: string[] }
     | { kind: "inconclusive"; reason: string }
+    | { kind: "stopped"; reason: string }
   > {
     const state = this.state;
     const goal = state ? this.deps.machine.getActive() : undefined;
     if (!state || !goal) return { kind: "inconclusive", reason: "no active loop goal" };
 
+    // #46: the verifier has no tools — give it the checklist itself and what
+    // the loop actually did, not just the task-file path.
+    const taskFile = this.taskPath(state.name);
+    const evidence = this.evidence?.();
     const brief = assembleEvidenceBrief({
       objective: goal.objective,
       objectiveDigest: goal.objectiveDigest,
       claim: "Every checklist item in the task file is checked.",
-      changedFiles: [this.taskPath(state.name)],
-      commands: [],
-      recentTail: [],
+      checklist: { path: taskFile, text: tryRead(taskFile) ?? "" },
+      changedFiles: evidence?.changedFiles.length ? evidence.changedFiles : [taskFile],
+      commands: evidence?.commands ?? [],
+      recentTail: evidence?.recentTail ?? [],
     });
     const verdict: VerificationVerdict = await verifyCompletion(
       {
@@ -377,10 +405,31 @@ export class RalphLoop {
       });
       return { kind: "met", reason: verdict.reason };
     }
+    const stopped = this.stopIfSettledOut(settled);
+    if (stopped) return { kind: "stopped", reason: stopped };
     if (verdict.verdict === "not_met") {
       return { kind: "not_met", reason: verdict.reason, missing: [...verdict.missing] };
     }
     return { kind: "inconclusive", reason: verdict.reason };
+  }
+
+  /**
+   * The settlement paused or ended the loop's goal (stall cap, repeated
+   * inconclusive/not_met verdicts, turn cap, …): park the owner on a pause
+   * (resumable) or finish it, like the goal continuation does. Returns the
+   * user-facing reason, undefined while the goal is still running.
+   */
+  private stopIfSettledOut(settled: GoalState | undefined): string | undefined {
+    if (!settled || settled.status === "active" || settled.status === "waiting") return undefined;
+    const state = this.state;
+    const reason = settled.reason ?? settled.status;
+    if (settled.status === "paused") {
+      if (!this.deps.owner.suspend(reason)) this.deps.owner.finish(reason);
+      return `loop paused (${reason}) — needs a human call; /unipi:ralph resume to continue.`;
+    }
+    this.deps.owner.finish(reason);
+    if (state) this.deps.onEvent?.({ type: "loop_end", name: state.name, reason, iterations: state.iteration });
+    return `loop ended (${reason}).`;
   }
 
   /** Durable outbox (UNI-283): the iteration prompt survives a crash before delivery. */

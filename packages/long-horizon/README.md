@@ -37,7 +37,8 @@ when the task finishes or cannot continue.
 | Command | What it does |
 |---|---|
 | `/unipi:goal <prompt>` | Runs the prompt in `goal` mode. |
-| `/unipi:ralph start <name> <content>` | Starts a loop with a Markdown checklist of `- [ ]` items. |
+| `/unipi:ralph start <name> <content>` | Starts a loop with a Markdown checklist of `- [ ]` items. Line breaks, headings and indentation are kept. |
+| `/unipi:ralph start <name> --file <path>` | Starts a loop with the checklist in a file. The path is relative to the working directory. |
 | `/unipi:ralph <prompt>` | Runs the prompt in `ralph` mode. |
 | `/unipi:swarm <prompt>` | Runs the prompt in `swarm` mode. |
 | `/unipi:graph <prompt>` | Runs the prompt in `graph` mode. |
@@ -48,8 +49,22 @@ when the task finishes or cannot continue.
 | `/unipi:<mode> clear` | Removes the parked owner. |
 | `/unipi:regular` | Ends the active owner. Sets the session to `none` mode. |
 
-When you start a new mode, the active owner goes to the park slot. If the park
-slot is full, the command fails. Resume or clear the parked owner first.
+When you start a new mode, the active owner goes to the park slot. A parked
+goal or ralph loop is paused and does not run turns. If the park slot is full,
+the command fails and the active owner keeps running. Resume or clear the
+parked owner first.
+
+### Token budget
+
+A goal's token budget counts:
+
+- every turn the goal drives, from the kickoff turn to the last verified turn;
+- the verifier and progress-estimate calls made for the goal.
+
+The turn in which you created the goal does not count. The budget is checked
+when a turn ends, so one turn can go past it. When the budget is used up, the
+goal stops as `budget_limited` and the agent gets one wrap-up turn. The wrap-up
+turn does not count. Usage is kept when you pause and resume the goal.
 
 ## Agent tools
 

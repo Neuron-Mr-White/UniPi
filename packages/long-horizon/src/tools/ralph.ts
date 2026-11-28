@@ -42,6 +42,12 @@ export function registerRalphTools(pi: ExtensionAPI, loop: RalphLoop): void {
               "Report the final summary to the user.",
           );
         }
+        if (verdict.kind === "stopped") {
+          return textResult(
+            `Verifier did not accept the completion claim and the ${verdict.reason} ` +
+              "Stop working and report the situation to the user.",
+          );
+        }
         if (verdict.kind === "not_met") {
           return textResult(
             `Verifier rejected the completion claim: ${verdict.reason}` +

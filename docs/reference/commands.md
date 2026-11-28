@@ -129,8 +129,10 @@ The subcommands work the same in each mode:
 | `resume` | Makes the parked owner active again. |
 | `clear` | Deletes the parked owner. |
 
-`/unipi:ralph start <name>` reads the task file `.unipi/ralph/<name>.md`. You can
-also paste the task content after the name.
+`/unipi:ralph start <name> <content>` writes the checklist after the name to the
+loop's task file. Line breaks, headings and indentation are kept.
+`/unipi:ralph start <name> --file <path>` reads the checklist from a file
+instead. The path is relative to the working directory.
 
 ## [mcp](../../packages/mcp/README.md)
 

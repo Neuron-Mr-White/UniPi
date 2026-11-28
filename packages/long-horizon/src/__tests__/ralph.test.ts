@@ -288,3 +288,66 @@ test("ralph iteration prompts are persisted as the goal's pending continuation",
   assert.equal(machine.get()?.pendingContinuation?.text, sent.at(-1));
   rmSync(dir, { recursive: true, force: true });
 });
+
+// ── #46: ralph completion verification ───────────────────────────────────
+
+test("#46: the verifier brief carries the checklist contents and the loop's evidence", async () => {
+  const { loop, dir } = rig();
+  loop.start("smoke", "- [ ] create a.txt\n- [ ] create b.txt");
+  writeFileSync(join(dir, "ralph", "smoke.md"), "- [x] create a.txt — verified: cat a.txt → A_OK\n- [x] create b.txt", "utf-8");
+  loop.setEvidence(() => ({
+    changedFiles: ["a.txt", "b.txt"],
+    commands: ["cat a.txt b.txt"],
+    recentTail: [{ role: "toolResult", text: "bash cat a.txt b.txt: A_OK\nB_OK" }],
+  }));
+  let prompt = "";
+  loop.setEvaluate(async (p) => {
+    prompt = p;
+    return '{"verdict":"met","reason":"files verified","missing":[]}';
+  });
+  assert.equal(loop.onRalphDone().ok, true);
+  const verdict = await loop.verifyCompletion();
+  assert.equal(verdict.kind, "met");
+  assert.match(prompt, /--- CHECKLIST .*smoke\.md \(worker-maintained\) ---\n- \[x\] create a\.txt — verified: cat a\.txt → A_OK/);
+  assert.match(prompt, /--- CHANGED FILES ---\na\.txt\nb\.txt/);
+  assert.match(prompt, /--- COMMANDS RUN ---\ncat a\.txt b\.txt/);
+  assert.match(prompt, /toolResult: bash cat a\.txt b\.txt: A_OK/);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("#46: repeated inconclusive ralph_done claims pause the loop for a human call", async () => {
+  const { loop, machine, owner, dir } = rig();
+  loop.start("smoke", "- [ ] a");
+  writeFileSync(join(dir, "ralph", "smoke.md"), "- [x] a", "utf-8");
+  loop.setEvaluate(async () => '{"verdict":"inconclusive","reason":"weak evidence","missing":[]}');
+  assert.equal(loop.onRalphDone().ok, true);
+  assert.equal((await loop.verifyCompletion()).kind, "inconclusive");
+  // The turn-end settlement between attempts must not reset the streak.
+  const mid = machine.getActive()!;
+  machine.settleTurn({ goalId: mid.goalId, revision: mid.revision });
+  assert.equal(machine.get()?.inconclusiveStreak, 1);
+  assert.equal(loop.onRalphDone().ok, true);
+  const second = await loop.verifyCompletion();
+  assert.equal(second.kind, "stopped");
+  assert.equal(machine.get()?.status, "paused");
+  assert.equal(machine.get()?.reason, "paused(verifier_inconclusive)");
+  assert.equal(owner.getActive(), undefined);
+  assert.equal(owner.getParked()?.kind, "ralph-loop");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("#46: ralph_done counts progress only when more items got checked", () => {
+  const { loop, machine, dir } = rig();
+  loop.start("grind", "- [ ] a\n- [ ] b\n- [ ] c", { itemsPerIteration: 1 });
+  writeFileSync(join(dir, "ralph", "grind.md"), "- [x] a\n- [ ] b\n- [ ] c", "utf-8");
+  loop.onRalphDone();
+  assert.equal(machine.get()?.noProgressStreak, 0);
+  loop.onRalphDone(); // nothing new checked
+  assert.equal(machine.get()?.noProgressStreak, 1);
+  loop.onRalphDone();
+  assert.equal(machine.get()?.noProgressStreak, 2);
+  writeFileSync(join(dir, "ralph", "grind.md"), "- [x] a\n- [x] b\n- [ ] c", "utf-8");
+  loop.onRalphDone();
+  assert.equal(machine.get()?.noProgressStreak, 0);
+  rmSync(dir, { recursive: true, force: true });
+});

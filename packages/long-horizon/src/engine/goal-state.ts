@@ -7,9 +7,12 @@
  * via resume (lease renewed) except complete.
  *
  * Settlement rules per turn (design §3, study §3/§6):
- *   - token budget is BASELINE-PENDING: the first settlement that observes
- *     tokensNow writes the baseline — "the budget bounds what the goal
- *     drives, not the turn it was born beside" (Maka)
+ *   - token budget: each settlement adds the turn's own usage (`tokensUsed`,
+ *     per run, never a cumulative counter) and side calls (verifier,
+ *     progress estimate) add theirs via recordSideUsage. The turn the goal was
+ *     created in never settles, so it is not counted — "the budget bounds
+ *     what the goal drives, not the turn it was born beside" (Maka). Usage is
+ *     recorded on every settlement, terminal ones included (#45)
  *   - turn cap: turn + 1 >= maxTurns → budget_limited(max_turns)
  *   - stall: madeProgress=true resets the streak; false increments toward
  *     stallCap → paused(no_progress); undefined is NEUTRAL (verifier failure
@@ -116,7 +119,7 @@ export interface GoalState {
   readonly status: GoalStatus;
   readonly reason?: GoalStatusReason;
   readonly tokenBudget: number | null;
-  /** Written at the first settlement that observes tokensNow. */
+  /** True until the first settlement or side call records usage. */
   readonly tokensBaselinePending: boolean;
   /** True when the current tokens figure was estimated (no provider usage). */
   readonly tokensEstimated?: boolean;
@@ -156,14 +159,15 @@ export interface GoalSettlement {
   /** Host-side judge of progress; undefined = neutral (evaluator failure). */
   readonly madeProgress?: boolean;
   readonly waiting?: boolean;
-  readonly tokensNow?: number;
+  /** Tokens this turn used (per run, not cumulative); added to the goal's total. */
+  readonly tokensUsed?: number;
   /** Worker proposed blocked this turn (non-safety). */
   readonly blockedProposal?: boolean;
   /** Safety/policy refusal — immediately terminal. */
   readonly safetyRefusal?: boolean;
   /** The evaluator itself failed twice (error/timeout/unparseable) — pause, don't guess. */
   readonly verifierUnavailable?: boolean;
-  /** tokensNow was estimated from message sizes, not read from provider usage. */
+  /** tokensUsed was estimated from message sizes, not read from provider usage. */
   readonly tokensEstimated?: boolean;
 }
 
@@ -299,8 +303,10 @@ export class GoalMachine {
     const next = this.withGoal(goal, {
       status: "active",
       lease: renew(goal.lease),
-      // mcode: a resumed run gets a fresh blocked audit.
+      // mcode: a resumed run gets a fresh blocked audit (and a fresh
+      // inconclusive streak: the human looked at it).
       blockedProposalStreak: 0,
+      inconclusiveStreak: 0,
     });
     this.goal = next;
     this.commit(next, goal.status);
@@ -394,6 +400,21 @@ export class GoalMachine {
     return next;
   }
 
+  /**
+   * Usage of a side call made for the goal (verifier, progress estimate).
+   * Bookkeeping, not a transition: the revision/updatedAt CAS pair is
+   * untouched, so a settlement already in flight (verify → settle) still
+   * lands. The budget is enforced at the next settlement.
+   */
+  recordSideUsage(tokens: number): GoalState | undefined {
+    const goal = this.goal;
+    if (!goal || TERMINAL_GOAL_STATUSES.has(goal.status) || !(tokens > 0)) return undefined;
+    const next: GoalState = Object.freeze({ ...goal, ...addUsage(goal, tokens) });
+    this.goal = next;
+    this.persist(next);
+    return next;
+  }
+
   // ── settlement ───────────────────────────────────────────────────────
 
   settleTurn(input: GoalSettlement): GoalState | undefined {
@@ -405,9 +426,11 @@ export class GoalMachine {
 
     let status: GoalStatus = goal.status;
     let reason: GoalStatusReason | undefined = goal.reason;
-    let tokensAtStart = goal.tokensAtStart;
-    let tokensNow = goal.tokensNow;
-    let tokensBaselinePending = goal.tokensBaselinePending;
+    // Token accounting first: every outcome below (met included) records it.
+    const tokens: Partial<GoalState> = {
+      ...(input.tokensUsed !== undefined ? addUsage(goal, input.tokensUsed) : {}),
+      ...(input.tokensEstimated !== undefined ? { tokensEstimated: input.tokensEstimated } : {}),
+    };
     let turn = goal.turn;
     let noProgressStreak = goal.noProgressStreak;
     let notMetStreak = goal.notMetStreak;
@@ -420,23 +443,23 @@ export class GoalMachine {
       // unproven verdict must never advance (or stall) the goal.
       if (input.verifierUnavailable) {
         const next = this.withGoal(goal, {
+          ...tokens,
           status: "paused",
           reason: "paused(verifier_unavailable)",
           inconclusiveStreak: 0,
-          ...(input.tokensEstimated !== undefined ? { tokensEstimated: input.tokensEstimated } : {}),
         });
         this.goal = next;
         this.commit(next, goal.status);
         return next;
       }
       if (input.verifier.verdict === "met") {
-        const next = this.withGoal(goal, { status: "complete", reason: "complete(verifier_met)", inconclusiveStreak: 0 });
+        const next = this.withGoal(goal, { ...tokens, status: "complete", reason: "complete(verifier_met)", inconclusiveStreak: 0 });
         this.goal = next;
         this.commit(next, goal.status);
         return next;
       }
       if (input.verifier.verdict === "impossible") {
-        const next = this.withGoal(goal, { status: "blocked", reason: "blocked(verifier_impossible)", inconclusiveStreak: 0 });
+        const next = this.withGoal(goal, { ...tokens, status: "blocked", reason: "blocked(verifier_impossible)", inconclusiveStreak: 0 });
         this.goal = next;
         this.commit(next, goal.status);
         return next;
@@ -447,6 +470,7 @@ export class GoalMachine {
         inconclusiveStreak = 0;
         if (notMetStreak >= NOT_MET_STREAK_CAP) {
           const next = this.withGoal(goal, {
+            ...tokens,
             status: "paused",
             reason: "paused(no_progress_after_completion_claim)",
             notMetStreak,
@@ -462,6 +486,7 @@ export class GoalMachine {
         inconclusiveStreak = inconclusiveStreak + 1;
         if (inconclusiveStreak >= INCONCLUSIVE_STREAK_CAP) {
           const next = this.withGoal(goal, {
+            ...tokens,
             status: "paused",
             reason: "paused(verifier_inconclusive)",
             inconclusiveStreak,
@@ -471,13 +496,15 @@ export class GoalMachine {
           return next;
         }
       }
-    } else {
-      inconclusiveStreak = 0;
     }
+    // A turn without a verdict leaves inconclusiveStreak alone (#46): only a
+    // decisive verdict or a resume resets it, so repeated weak-evidence claims
+    // with work in between (ralph_done, then the turn-end settlement) still
+    // reach the human-call pause.
 
     // 2. Safety refusal is immediately terminal.
     if (input.safetyRefusal) {
-      const next = this.withGoal(goal, { status: "blocked", reason: "blocked(safety_policy)" });
+      const next = this.withGoal(goal, { ...tokens, status: "blocked", reason: "blocked(safety_policy)" });
       this.goal = next;
       this.commit(next, goal.status);
       return next;
@@ -487,7 +514,7 @@ export class GoalMachine {
     if (input.blockedProposal) {
       blockedProposalStreak += 1;
       if (blockedProposalStreak >= BLOCKED_PROPOSAL_THRESHOLD) {
-        const next = this.withGoal(goal, { status: "blocked", reason: "blocked(threshold_3turns)", blockedProposalStreak });
+        const next = this.withGoal(goal, { ...tokens, status: "blocked", reason: "blocked(threshold_3turns)", blockedProposalStreak });
         this.goal = next;
         this.commit(next, goal.status);
         return next;
@@ -496,33 +523,21 @@ export class GoalMachine {
       blockedProposalStreak = 0;
     }
 
-    // 4. Token accounting (baseline-pending) and budget.
-    if (input.tokensNow !== undefined) {
-      if (tokensBaselinePending) {
-        tokensAtStart = input.tokensNow;
-        tokensNow = input.tokensNow;
-        tokensBaselinePending = false;
-      } else {
-        tokensNow = Math.max(tokensNow, input.tokensNow);
-      }
-      if (goal.tokenBudget !== null && tokensNow - tokensAtStart >= goal.tokenBudget) {
-        const next = this.withGoal(goal, {
-          status: "budget_limited",
-          reason: "budget_limited(token)",
-          tokensAtStart,
-          tokensNow,
-          tokensBaselinePending,
-        });
-        this.goal = next;
-        this.commit(next, goal.status);
-        return next;
-      }
+    // 4. Token budget (turn usage + side calls recorded since the last turn).
+    const tokensAtStart = tokens.tokensAtStart ?? goal.tokensAtStart;
+    const tokensNow = tokens.tokensNow ?? goal.tokensNow;
+    const baselinePending = tokens.tokensBaselinePending ?? goal.tokensBaselinePending;
+    if (goal.tokenBudget !== null && !baselinePending && tokensNow - tokensAtStart >= goal.tokenBudget) {
+      const next = this.withGoal(goal, { ...tokens, status: "budget_limited", reason: "budget_limited(token)" });
+      this.goal = next;
+      this.commit(next, goal.status);
+      return next;
     }
 
     // 5. Turn cap.
     turn += 1;
     if (turn >= goal.maxTurns) {
-      const next = this.withGoal(goal, { status: "budget_limited", reason: "budget_limited(max_turns)", turn });
+      const next = this.withGoal(goal, { ...tokens, status: "budget_limited", reason: "budget_limited(max_turns)", turn });
       this.goal = next;
       this.commit(next, goal.status);
       return next;
@@ -536,6 +551,7 @@ export class GoalMachine {
         noProgressStreak += 1;
         if (noProgressStreak >= goal.stallCap) {
           const next = this.withGoal(goal, {
+            ...tokens,
             status: "paused",
             reason: "paused(no_progress)",
             turn,
@@ -560,12 +576,9 @@ export class GoalMachine {
     }
 
     const next = this.withGoal(goal, {
+      ...tokens,
       status,
       ...(reason !== undefined ? { reason } : { reason: undefined }),
-      tokensAtStart,
-      tokensNow,
-      tokensBaselinePending,
-      ...(input.tokensEstimated !== undefined ? { tokensEstimated: input.tokensEstimated } : {}),
       turn,
       noProgressStreak,
       notMetStreak,
@@ -601,6 +614,24 @@ export class GoalMachine {
     this.persist(goal);
     this.deps.onChange?.(goal, previous);
   }
+}
+
+/**
+ * Add usage to the goal's running total. The first recording drops the
+ * baseline-pending flag; tokensAtStart stays where it was (0 for new goals,
+ * the old absolute baseline for goals persisted before #45), so
+ * `tokensNow - tokensAtStart` is always the goal's usage.
+ */
+function addUsage(
+  goal: GoalState,
+  tokens: number,
+): Pick<GoalState, "tokensAtStart" | "tokensNow" | "tokensBaselinePending"> {
+  const base = goal.tokensBaselinePending ? goal.tokensNow : goal.tokensAtStart;
+  return {
+    tokensAtStart: base,
+    tokensNow: goal.tokensNow + Math.max(0, tokens),
+    tokensBaselinePending: false,
+  };
 }
 
 function renew(lease: GoalLease): GoalLease {

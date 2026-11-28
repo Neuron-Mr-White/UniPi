@@ -15,7 +15,7 @@ import { longHorizonCompactionBrief } from "./src/compaction-brief.js";
 import { OwnerCoordinator, type OwnerEvent } from "./src/owner.js";
 import { Gate } from "./src/gate.js";
 import { lhStateFrom } from "./src/lh-state.js";
-import { registerLongHorizonCommands, stopActiveOwner } from "./src/commands.js";
+import { registerLongHorizonCommands, stopActiveOwner, syncGoalWithOwner } from "./src/commands.js";
 import { loadSettings } from "./src/settings.js";
 import { GoalMachine } from "./src/engine/goal-state.js";
 import { GoalToolset } from "./src/tools/goal.js";
@@ -144,6 +144,7 @@ export default function longHorizon(pi: ExtensionAPI): void {
   }
   // Bound once the graph engine exists (owner events can fire before that).
   let graphOwnerChanged: ((event: OwnerEvent) => void) | undefined;
+  let goalOwnerChanged: ((event: OwnerEvent) => void) | undefined;
   const sessionInfo: { id?: string; name?: string; pid?: number } = {};
   const owner = new OwnerCoordinator({
     statePath,
@@ -158,6 +159,8 @@ export default function longHorizon(pi: ExtensionAPI): void {
         stash.take();
         stashMetaState = { meta: undefined, kickoff: false };
       }
+      // #47: a goal/ralph owner's park/resume/clear drives its goal machine.
+      goalOwnerChanged?.(event);
       // UNI-279: a graph/swarm owner's lifecycle drives its durable graph.
       graphOwnerChanged?.(event);
       bus.emit(UNIPI_EVENTS.LONG_HORIZON_OWNER_CHANGED, {
@@ -174,7 +177,6 @@ export default function longHorizon(pi: ExtensionAPI): void {
   const suspendActiveFor = (mode: string): boolean => {
     const active = owner.getActive();
     if (!active) return true;
-    if (active.kind === "goal") machine.pause("paused(superseded)");
     const suspended = owner.suspend(`paused(superseded_by:${mode})`);
     if (suspended) {
       bus.emit(UNIPI_EVENTS.LONG_HORIZON_OWNER_CHANGED, {
@@ -306,6 +308,7 @@ export default function longHorizon(pi: ExtensionAPI): void {
     statePath: () => lhStatePath("goal.json"),
     onChange: () => publishProgress(),
   });
+  goalOwnerChanged = (event) => syncGoalWithOwner(event, machine);
   const toolset = new GoalToolset({ machine, owner });
   toolset.register(pi);
   const todoStore = new TodoStore();

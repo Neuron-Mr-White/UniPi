@@ -267,13 +267,12 @@ test("waiting via turn signal schedules a backoff wake that continues the goal",
 test("budget_limited delivers exactly one wrap-up turn", async () => {
   const r = rig();
   await startGoal(r, { tokenBudget: 1_000 });
-  // Turn 1: baseline lands at 10_000 (baseline-pending). Turn 2: blows past it.
-  let tokens = 10_000;
+  // Turn 1 uses 600 (within budget). Turn 2 uses 600 more: 1_200 >= 1_000.
+  const tokens = 600;
   const cont = r.continuation as unknown as { deps: { getTokenCount?: () => number } };
   cont.deps.getTokenCount = () => tokens;
   const first = await r.continuation.onTurnEnd(activity());
-  assert.equal(first.action, "continue"); // baseline written, within budget
-  tokens = 999_999;
+  assert.equal(first.action, "continue");
   const decision = await r.continuation.onTurnEnd(activity());
   assert.deepEqual(decision, { action: "stopped", terminal: "budget_limited(token)", wrapUp: true });
   assert.equal(r.sent.filter((m) => m === WRAP_UP_PROMPT).length, 1);
